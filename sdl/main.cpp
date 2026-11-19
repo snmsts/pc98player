@@ -999,7 +999,7 @@ static void write_template_ini(const std::string& path, const std::string& start
     std::ostringstream t;
     t << "; PC98PLAYER.INI  -- このフォルダのゲームを PC98PLAYER で起動するための設定" << nl
       << "[PC98PLAYER]" << nl
-      << "; 最初に実行するプログラムまたはバッチファイル（引数は Args=）" << nl
+      << "; 最初に実行するプログラムまたはバッチファイル（引数は Args=）。空にすると、起動のたびに選ぶ画面が出る" << nl
       << "Start=" << start << nl << "Args=" << nl
       << "; ウインドウの表示倍率（1 で 640x400）" << nl << "Scale=2" << nl
       << "; 起動時に全画面（Alt+Enter でも切替）" << nl << "FullScreen=0" << nl
@@ -1329,7 +1329,53 @@ static void apply_boot_override(PlayerSettings* ps) {
     ps->cfg.floppy_image = g_boot_override.disk1;
     ps->cfg.floppy_image2 = g_boot_override.disk2;
 }
-// Root= を当ててゲームのフォルダを決め、PlayerSettings を作る（Start= が空なら推測）
+// 最初に実行するファイルを選んでもらう（INI の Start= が空のとき、起動のたびに。窓を作る前に、選び終わるまで待つ）。
+// ゲームのフォルダからの相対パス（直下ならファイル名だけ）を返す。やめたら空
+struct StartPick { SDL_AtomicInt done; std::string file; };
+static void SDLCALL start_pick_done(void* u, const char* const* list, int) {
+    StartPick* p = (StartPick*)u;
+    if (list && list[0]) p->file = list[0];
+    SDL_SetAtomicInt(&p->done, 1);
+}
+static std::string choose_start(const fs::path& dir, const std::string& guess, const std::string& title) {
+    static const SDL_DialogFileFilter flt[] = { {"起動できるファイル (*.bat;*.exe;*.com)", "bat;exe;com;BAT;EXE;COM"}, {"すべてのファイル", "*"} };
+    std::string ud = U8(norm(dir));
+    if (!ud.empty() && ud.back() != '/' && ud.back() != '\\') ud += (char)fs::path::preferred_separator;
+#ifdef _WIN32
+    ud = upper(ud);
+#endif
+    for (;;) {
+        StartPick p;
+        SDL_SetAtomicInt(&p.done, 0);
+        std::string def = U8(guess.empty() ? dir : dir / P(guess));
+        SDL_PropertiesID pr = SDL_CreateProperties();
+        SDL_SetPointerProperty(pr, SDL_PROP_FILE_DIALOG_FILTERS_POINTER, (void*)flt);
+        SDL_SetNumberProperty(pr, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER, 2);
+        SDL_SetStringProperty(pr, SDL_PROP_FILE_DIALOG_LOCATION_STRING, def.c_str());
+        SDL_SetStringProperty(pr, SDL_PROP_FILE_DIALOG_TITLE_STRING, title.c_str());
+        SDL_ShowFileDialogWithProperties(SDL_FILEDIALOG_OPENFILE, start_pick_done, &p, pr);
+        while (!SDL_GetAtomicInt(&p.done)) {   // 結果は別スレッドから届くことがある。届くまで（OS によっては）イベントを回して待つ
+            SDL_Event e;
+            while (SDL_PollEvent(&e)) {}
+            SDL_Delay(10);
+        }
+        SDL_DestroyProperties(pr);
+        if (p.file.empty()) return "";
+        std::string f = U8(norm(P(p.file))), uf = f;
+#ifdef _WIN32
+        uf = upper(uf);
+#endif
+        if (uf.compare(0, ud.size(), ud) == 0) {
+            std::string r = f.substr(ud.size());
+            for (auto& c : r) if (c == '/') c = '\\';   // MS-DOS のパス
+            return r;
+        }
+        message(SDL_MESSAGEBOX_WARNING, "ゲームのフォルダの中のファイルを選んでください:\n" + U8(dir));
+    }
+}
+// INI の Start= が空のとき、起動したときに選んでもらったファイル（INI には書かない。読み直し（F11 → R）でも使う）
+static std::string g_session_start;
+// Root= を当ててゲームのフォルダを決め、PlayerSettings を作る（Start= が空なら空のまま。起動のたびに選んでもらう）
 static void resolve_settings(const Ini& ini, PlayerSettings* ps, fs::path* game_dir) {
     std::error_code ec;
     fs::path dir = g_base_dir;
@@ -1342,7 +1388,6 @@ static void resolve_settings(const Ini& ini, PlayerSettings* ps, fs::path* game_
     }
     player_settings_from_ini(ini, U8(dir), ps);
     apply_boot_override(ps);
-    if (ps->cfg.start.empty() && !ps->cfg.boot_fd) ps->cfg.start = guess_start(U8(dir));
     *game_dir = dir;
 }
 // ホスト側（マウス・音・ゲームパッド）の設定。読めなかったゲームパッドの割り当てを返す
@@ -1376,6 +1421,7 @@ static bool reload_settings(PlayerSettings* out, std::string* err) {
     PlayerSettings ps;
     fs::path dir;
     resolve_settings(ini, &ps, &dir);
+    if (ps.cfg.start.empty() && !ps.cfg.boot_fd) ps.cfg.start = g_session_start;   // Start= が空: 起動したときに選んだファイルのまま
     if (ps.cfg.start.empty() && !ps.cfg.boot_fd) { *err = "INI の Start= が空なので、今の設定のまま起動し直しました"; return false; }
     // フロッピー: INI の FloppyDisk= が変わっていなければ、今入っているディスクのまま
     if (ps.cfg.floppy_image == g_ini_floppy) ps.cfg.floppy_image = floppy::current_path();
@@ -1482,9 +1528,9 @@ int main(int argc, char** argv) {
         std::string st = guess_start(U8(dir));
         write_template_ini(U8(ini_path), st);
         message(SDL_MESSAGEBOX_INFORMATION, "PC98PLAYER.INI が無かったので、ひな形を作りました。\n\n" +
-                (st.empty() ? std::string("起動するファイルが見つかりません。INI の Start= に書いてから、もう一度起動してください。")
+                (st.empty() ? std::string("起動するファイルが分からないので、Start= を空にしました。起動のたびに、最初に実行するファイルを選ぶ画面が出ます。\n"
+                                          "いつも同じファイルで始めるなら、INI の Start= に書いてください。")
                             : "Start=" + st + " で起動します。違う場合は INI を書き換えてください。"));
-        if (st.empty()) return 1;
     }
     Ini ini;
     if (fs::exists(ini_path, ec)) { load_ini_any(U8(ini_path), ini); g_ini_path = ini_path; }
@@ -1494,9 +1540,11 @@ int main(int argc, char** argv) {
     g_ini_floppy = ps.cfg.floppy_image;
     g_ini_floppy2 = ps.cfg.floppy_image2;
     if (ps.cfg.start.empty() && !ps.cfg.boot_fd) {
-        message(SDL_MESSAGEBOX_ERROR, "PC98PLAYER.INI の Start= が空です。最初に実行するファイル名を書いてください。\n\n読んだ INI: " +
-                U8(ini_path) + "\nゲームのフォルダ: " + U8(dir));
-        return 1;
+        // Start= が空: 起動のたびに、最初に実行するファイルを選んでもらう（INI は書き換えない）。やめたら終わる
+        std::string st = choose_start(dir, guess_start(U8(dir)), "最初に実行するファイルを選んでください（INI の Start= が空なので、起動のたびに選びます）");
+        if (st.empty()) { SDL_Quit(); return 0; }
+        ps.cfg.start = st;
+        g_session_start = st;
     }
     if (ps.cfg.trace && !getenv("PC98PLAYER_LOG")) set_log_env(hostfs::join(ps.cfg.root, "PC98PLAYER.LOG"));
     std::string startup_note = apply_host_settings(ini);
