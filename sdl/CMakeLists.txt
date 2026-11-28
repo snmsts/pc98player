@@ -61,7 +61,7 @@ endif()
 
 if(WIN32)
   target_compile_definitions(PC98PLAYER_SDL PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
-  target_link_libraries(PC98PLAYER_SDL PRIVATE winmm gdi32 user32 shell32 setupapi advapi32)
+  target_link_libraries(PC98PLAYER_SDL PRIVATE winmm gdi32 user32 shell32 setupapi advapi32 ole32 uuid)
   if(MINGW)
     target_link_options(PC98PLAYER_SDL PRIVATE -municode -static)   # UNICODE なので SDL の入口は wWinMain
   endif()

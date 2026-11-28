@@ -36,6 +36,7 @@
 #endif
 #include <windows.h>
 #include <mmsystem.h>
+#include <shobjidl.h>   // IFileOpenDialog（起動時のファイル選択）
 #endif
 
 namespace fs = std::filesystem;
@@ -1337,7 +1338,48 @@ static void SDLCALL start_pick_done(void* u, const char* const* list, int) {
     if (list && list[0]) p->file = list[0];
     SDL_SetAtomicInt(&p->done, 1);
 }
-static std::string choose_start(const fs::path& dir, const std::string& guess, const std::string& title) {
+#ifdef _WIN32
+// Windows: 新しい形式のファイル選択（IFileOpenDialog）。SDL のダイアログ（GetOpenFileName）は、
+// 前に選んだ場所を優先して、渡したフォルダを開かないことがある。SetFolder なら必ずそのフォルダを開く。
+// ダイアログを作れなかったら -1、やめたら 0、選んだら 1
+static int win_pick_file(const fs::path& folder, const std::string& title, std::string* out) {
+    auto W = [](const std::string& s) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        std::wstring w(n > 0 ? n - 1 : 0, L'\0');
+        if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
+        return w;
+    };
+    HRESULT ci = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    int r = -1;
+    IFileOpenDialog* fd = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fd)))) {
+        const COMDLG_FILTERSPEC flt[] = { {L"起動できるファイル (*.bat;*.exe;*.com)", L"*.bat;*.exe;*.com"}, {L"すべてのファイル (*.*)", L"*.*"} };
+        fd->SetFileTypes(2, flt);
+        fd->SetFileTypeIndex(1);
+        DWORD opt = 0; fd->GetOptions(&opt);
+        fd->SetOptions(opt | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST);
+        fd->SetTitle(W(title).c_str());
+        IShellItem* si = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(folder.wstring().c_str(), nullptr, IID_PPV_ARGS(&si)))) {
+            fd->SetFolder(si);   // 前回のフォルダより優先して、必ずここを開く
+            si->Release();
+        }
+        r = 0;
+        if (SUCCEEDED(fd->Show(nullptr))) {
+            IShellItem* res = nullptr;
+            if (SUCCEEDED(fd->GetResult(&res))) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(res->GetDisplayName(SIGDN_FILESYSPATH, &path))) { *out = U8(fs::path(path)); r = 1; CoTaskMemFree(path); }
+                res->Release();
+            }
+        }
+        fd->Release();
+    }
+    if (SUCCEEDED(ci)) CoUninitialize();
+    return r;
+}
+#endif
+static std::string choose_start(const fs::path& dir, const std::string& title) {
     static const SDL_DialogFileFilter flt[] = { {"起動できるファイル (*.bat;*.exe;*.com)", "bat;exe;com;BAT;EXE;COM"}, {"すべてのファイル", "*"} };
     std::string ud = U8(norm(dir));
     if (!ud.empty() && ud.back() != '/' && ud.back() != '\\') ud += (char)fs::path::preferred_separator;
@@ -1347,19 +1389,28 @@ static std::string choose_start(const fs::path& dir, const std::string& guess, c
     for (;;) {
         StartPick p;
         SDL_SetAtomicInt(&p.done, 0);
-        std::string def = U8(guess.empty() ? dir : dir / P(guess));
-        SDL_PropertiesID pr = SDL_CreateProperties();
-        SDL_SetPointerProperty(pr, SDL_PROP_FILE_DIALOG_FILTERS_POINTER, (void*)flt);
-        SDL_SetNumberProperty(pr, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER, 2);
-        SDL_SetStringProperty(pr, SDL_PROP_FILE_DIALOG_LOCATION_STRING, def.c_str());
-        SDL_SetStringProperty(pr, SDL_PROP_FILE_DIALOG_TITLE_STRING, title.c_str());
-        SDL_ShowFileDialogWithProperties(SDL_FILEDIALOG_OPENFILE, start_pick_done, &p, pr);
-        while (!SDL_GetAtomicInt(&p.done)) {   // 結果は別スレッドから届くことがある。届くまで（OS によっては）イベントを回して待つ
-            SDL_Event e;
-            while (SDL_PollEvent(&e)) {}
-            SDL_Delay(10);
+#ifdef _WIN32
+        int wr = win_pick_file(dir, title, &p.file);
+        if (wr == 0) return "";
+        if (wr < 0)
+#endif
+        {
+            // フォルダとして渡す: SDL（Windows）は末尾が区切りのときだけ、そのフォルダを開く。それ以外はファイル名の欄に入るだけ
+            std::string def = U8(dir);
+            if (!def.empty() && def.back() != '/' && def.back() != '\\') def += (char)fs::path::preferred_separator;
+            SDL_PropertiesID pr = SDL_CreateProperties();
+            SDL_SetPointerProperty(pr, SDL_PROP_FILE_DIALOG_FILTERS_POINTER, (void*)flt);
+            SDL_SetNumberProperty(pr, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER, 2);
+            SDL_SetStringProperty(pr, SDL_PROP_FILE_DIALOG_LOCATION_STRING, def.c_str());
+            SDL_SetStringProperty(pr, SDL_PROP_FILE_DIALOG_TITLE_STRING, title.c_str());
+            SDL_ShowFileDialogWithProperties(SDL_FILEDIALOG_OPENFILE, start_pick_done, &p, pr);
+            while (!SDL_GetAtomicInt(&p.done)) {   // 結果は別スレッドから届くことがある。届くまで（OS によっては）イベントを回して待つ
+                SDL_Event e;
+                while (SDL_PollEvent(&e)) {}
+                SDL_Delay(10);
+            }
+            SDL_DestroyProperties(pr);
         }
-        SDL_DestroyProperties(pr);
         if (p.file.empty()) return "";
         std::string f = U8(norm(P(p.file))), uf = f;
 #ifdef _WIN32
@@ -1370,7 +1421,7 @@ static std::string choose_start(const fs::path& dir, const std::string& guess, c
             for (auto& c : r) if (c == '/') c = '\\';   // MS-DOS のパス
             return r;
         }
-        message(SDL_MESSAGEBOX_WARNING, "ゲームのフォルダの中のファイルを選んでください:\n" + U8(dir));
+        message(SDL_MESSAGEBOX_WARNING, "ゲームのフォルダの中のファイルを選んでください:\n" + U8(dir) + "\n\n選んだファイル:\n" + f);
     }
 }
 // INI の Start= が空のとき、起動したときに選んでもらったファイル（INI には書かない。読み直し（F11 → R）でも使う）
@@ -1541,7 +1592,7 @@ int main(int argc, char** argv) {
     g_ini_floppy2 = ps.cfg.floppy_image2;
     if (ps.cfg.start.empty() && !ps.cfg.boot_fd) {
         // Start= が空: 起動のたびに、最初に実行するファイルを選んでもらう（INI は書き換えない）。やめたら終わる
-        std::string st = choose_start(dir, guess_start(U8(dir)), "最初に実行するファイルを選んでください（INI の Start= が空なので、起動のたびに選びます）");
+        std::string st = choose_start(dir, "最初に実行するファイルを選んでください（INI の Start= が空なので、起動のたびに選びます）");
         if (st.empty()) { SDL_Quit(); return 0; }
         ps.cfg.start = st;
         g_session_start = st;
