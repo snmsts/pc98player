@@ -37,7 +37,9 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <shobjidl.h>   // IFileOpenDialog（起動時のファイル選択）
+#include <imm.h>        // 日本語入力の入り切り
 #endif
+#include <deque>
 
 namespace fs = std::filesystem;
 
@@ -315,6 +317,124 @@ static void ov_text(int x, int y, uint32_t c, const std::string& utf8, int cente
     }
 }
 
+// ---- 日本語入力（OS の IME） --------------------------------------------------------
+//  PC-98 の中に FEP を常駐させず、OS の IME で変換する（win32 版と同じ考え方）。
+//  ・SDL の文字入力（SDL_StartTextInput）を使い、確定した文字（SDL_EVENT_TEXT_INPUT）をシフト JIS にして
+//    BIOS のキーバッファへ 1 バイトずつ積む。変換中の文字と候補は OS の IME の窓が出す
+//  ・Windows: 窓には IME をつないだままにして、入り切りは IME の開閉（半角/全角 か CTRL+変換）。起動時は閉じる
+//    それ以外: CTRL+変換 で SDL の文字入力そのものを入り切りする（IME の開閉は OS にまかせる）
+//  ・IME が使ったキーは SDL がキーの出来事にしないので、PC-98 には届かない。
+//    IME を通らなかったキーは、キーの出来事のすぐ後にその文字が来る。それはキーとして送ってあるので文字としては積まない
+//  INI の IME=0 で使わない
+static bool g_ime_enabled = true;
+static bool g_ime_on = false;          // Windows 以外: 文字入力を始めている
+static bool g_ime_key_char = false;    // 直前の出来事がキーを押したこと（次に来る文字はそのキーの文字）
+static bool g_ime_title = false;       // タイトルに出している状態
+static std::deque<uint8_t> g_ime_queue;   // 確定してまだ積んでいない文字（シフト JIS）
+#ifdef _WIN32
+static HWND ime_hwnd() {
+    return g_win ? (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(g_win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr) : nullptr;
+}
+#endif
+static bool ime_is_open() {
+    if (!g_ime_enabled || !g_win) return false;
+#ifdef _WIN32
+    HWND h = ime_hwnd(); if (!h) return false;
+    HIMC c = ImmGetContext(h); if (!c) return false;
+    bool o = ImmGetOpenStatus(c) != FALSE;
+    ImmReleaseContext(h, c);
+    return o;
+#else
+    return g_ime_on;
+#endif
+}
+static void ime_set_open(bool on) {
+    if (!g_ime_enabled || !g_win) return;
+#ifdef _WIN32
+    HWND h = ime_hwnd(); if (!h) return;
+    HIMC c = ImmGetContext(h); if (!c) return;
+    ImmSetOpenStatus(c, on ? TRUE : FALSE);
+    ImmReleaseContext(h, c);
+#else
+    if (on) SDL_StartTextInput(g_win); else SDL_StopTextInput(g_win);
+    g_ime_on = on;
+#endif
+}
+static void ime_apply_enabled() {
+    if (!g_win) return;
+    g_ime_queue.clear();
+    g_ime_key_char = false;
+#ifdef _WIN32
+    if (g_ime_enabled) { SDL_StartTextInput(g_win); ime_set_open(false); }
+    else SDL_StopTextInput(g_win);   // IME をつながない
+#else
+    SDL_StopTextInput(g_win);
+    g_ime_on = false;
+#endif
+}
+// 変換の窓を、PC-98 のテキストカーソルの位置に、画面の文字と同じ大きさで出す（変わったときだけ OS に伝わる）
+static void ime_place() {
+    if (!g_p || !g_ime_enabled || !ime_is_open()) return;
+    Machine* m = g_p->m;
+    int rowh = (m->gdcm.csrform[0] & 0x1F) + 1;
+    if (rowh < 8) rowh = 16;
+    uint32_t ead = m->gdcm.ead & 0x1FFF;
+    int col = (int)(ead % 80), row = (int)(ead / 80);
+    float ky = (g_p->fb_h == 480) ? 400.0f / 480.0f : 1.0f;   // 640x480 は 400 の高さに縮めて映している
+    float y = row * rowh * ky;
+    if (y > 400 - 16) y = 400 - 16;
+    float x0, y0, x1, y1;
+    SDL_RenderCoordinatesToWindow(g_ren, col * 8.0f, y, &x0, &y0);
+    SDL_RenderCoordinatesToWindow(g_ren, 640.0f, y + rowh * ky, &x1, &y1);
+    SDL_Rect r = {(int)x0, (int)y0, std::max(1, (int)(x1 - x0)), std::max(1, (int)(y1 - y0))};
+#ifdef _WIN32
+    {   // 文字の大きさを画面に合わせる（SDL は変換の窓の縦の位置にこの高さを使う。正の値 = 字の枠の高さ）
+        static int s_h = 0;
+        float fx, fy0, fy1;
+        SDL_RenderCoordinatesToWindow(g_ren, 0, 0, &fx, &fy0);
+        SDL_RenderCoordinatesToWindow(g_ren, 0, 16.0f * ky, &fx, &fy1);
+        int fh = std::max(8, (int)(fy1 - fy0 + 0.5f));
+        HWND h = ime_hwnd();
+        if (h && fh != s_h) {
+            if (HIMC c = ImmGetContext(h)) {
+                LOGFONTW lf = {};
+                lf.lfHeight = fh; lf.lfCharSet = SHIFTJIS_CHARSET;
+                wcscpy(lf.lfFaceName, L"ＭＳ ゴシック");
+                ImmSetCompositionFontW(c, &lf);
+                ImmReleaseContext(h, c);
+                s_h = fh;
+            }
+        }
+    }
+#endif
+    SDL_SetTextInputArea(g_win, &r, 0);
+}
+// 確定した文字を受け取る（シフト JIS にして待ち行列へ）
+static void ime_take_text(const char* utf8) {
+    if (!utf8 || !*utf8) return;
+    if (g_ime_key_char) { g_ime_key_char = false; return; }   // キーとして送ったものの文字
+    if (!ime_is_open()) return;
+    std::string sj = hostfs::to_sjis(utf8);
+    for (unsigned char ch : sj) if (ch >= 0x20 && ch != 0x7F) g_ime_queue.push_back(ch);
+}
+// フレームごとに、キーバッファの空いているぶんだけ積む（漢字の 2 バイトは分けない）
+static void ime_feed() {
+    if (!g_p || g_ime_queue.empty()) return;
+    Machine* m = g_p->m;
+    while (!g_ime_queue.empty()) {
+        uint8_t b = g_ime_queue.front();
+        bool lead = (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC);
+        if (lead && g_ime_queue.size() >= 2) {
+            if (bios_key_available(m) > 14) break;
+            bios_key_put_char(m, b); g_ime_queue.pop_front();
+            bios_key_put_char(m, g_ime_queue.front()); g_ime_queue.pop_front();
+        } else {
+            if (!bios_key_put_char(m, b)) break;
+            g_ime_queue.pop_front();
+        }
+    }
+}
+
 // ---- マウスの捕獲・タイトル ----------------------------------------------------------
 static int g_title_mhz = 0;   // タイトルに出している CPU の速さ（MHz。0 = まだ）
 static void update_title() {
@@ -334,6 +454,8 @@ static void update_title() {
     else if (g_captured) t += "  [マウス使用中: F12 で解放]";
     else t += "  [クリックでマウスを使う]";
     if (g_turbo) t += "  [早送り]";
+    g_ime_title = ime_is_open();
+    if (g_ime_title) t += "  [日本語入力]";
     if (g_memedit_paused) t += "  [一時停止中: エディタ操作中]";
     SDL_SetWindowTitle(g_win, t.c_str());
 }
@@ -851,6 +973,12 @@ static void on_event(SDL_Event& e, bool& running) {
         bool alt = (e.key.mod & SDL_KMOD_ALT) != 0, shift = (e.key.mod & SDL_KMOD_SHIFT) != 0;
         if (down && (sc == SDL_SCANCODE_RETURN) && (alt || (e.key.mod & SDL_KMOD_GUI))) { if (first) toggle_fullscreen(); break; }
         if (g_menu != MENU_NONE) { if (down) on_menu_key(sc, first); break; }
+        // この後に来る文字は、このキーの文字（キーとして送るので、文字としては積まない）
+        g_ime_key_char = down && !(sc >= SDL_SCANCODE_LCTRL && sc <= SDL_SCANCODE_RGUI) && sc != SDL_SCANCODE_CAPSLOCK;
+        if (g_ime_enabled && down && sc == SDL_SCANCODE_INTERNATIONAL4 && (e.key.mod & SDL_KMOD_CTRL)) {   // CTRL+変換: 日本語入力の入り切り
+            if (first) { ime_set_open(!ime_is_open()); update_title(); }
+            break;
+        }
         if (sc == SDL_SCANCODE_F11) { if (first) menu_open(shift ? MENU_SAVE : MENU_LOAD); break; }
         if (sc == SDL_SCANCODE_F12) {
             if (shift || g_turbo) { g_turbo = down; update_title(); break; }   // Shift+F12（押している間）= 早送り
@@ -860,6 +988,10 @@ static void on_event(SDL_Event& e, bool& running) {
         int k = map_key(sc);
         if (k >= 0 && g_p && (!e.key.repeat || g_p->ps.cfg.key_repeat)) machine_key(g_p->m, (uint8_t)k, down);
         break; }
+    case SDL_EVENT_TEXT_INPUT:
+        if (g_menu == MENU_NONE) ime_take_text(e.text.text);
+        else g_ime_key_char = false;
+        break;
     case SDL_EVENT_MOUSE_MOTION:
         if (g_mouse_shared && g_menu == MENU_NONE) {
             // 共有モード: カーソルが画面（640x400）の上にある間だけ、その動きを PC-98 のドット数に直して送る
@@ -1044,6 +1176,7 @@ static void write_template_ini(const std::string& path, const std::string& start
       << "; ゲームが終わったら窓を閉じる" << nl << "ExitOnEnd=1" << nl
       << "; 非アクティブ時に一時停止" << nl << "PauseInactive=0" << nl
       << "; マウスの中ボタン（ホイール）クリックでマウスを放す（0 で無効。F12 は常に有効）" << nl << "MiddleRelease=1" << nl
+      << "; OS の日本語入力（IME）を使う（Windows は 半角/全角 か CTRL+変換、ほかは CTRL+変換 で入り切り。0 で使わない）" << nl << "IME=1" << nl
       << "; 1 にするとマウスを一切捕まえない（マウスを使わないソフト向け）" << nl
       << "; 2 にすると捕まえずに、カーソルがゲームの画面の上にある間だけマウスを送る（メモリエディタなど、ほかの窓と行き来するとき向け）" << nl
       << "MouseLockDisable=0" << nl
@@ -1447,6 +1580,10 @@ static std::string apply_host_settings(const Ini& ini) {
     g_pause_inactive = ini.geti("PC98PLAYER.PAUSEINACTIVE", 0) != 0;
     g_middle_release = ini.geti("PC98PLAYER.MIDDLERELEASE", 1) != 0;
     {
+        bool ime = ini.geti("PC98PLAYER.IME", 1) != 0;   // 窓ができる前は覚えるだけ（窓を作ったところで当てる）
+        if (ime != g_ime_enabled) { g_ime_enabled = ime; ime_apply_enabled(); }
+    }
+    {
         int md = ini.geti("PC98PLAYER.MOUSELOCKDISABLE", 0);
         g_mouse_lock_disable = md == 1;   // 1: マウスを使わない
         g_mouse_shared = md == 2;         // 2: 捕まえずに、画面の上にある間だけ送る
@@ -1616,6 +1753,7 @@ int main(int argc, char** argv) {
     g_ren = g_win ? SDL_CreateRenderer(g_win, nullptr) : nullptr;
     if (!g_ren) { message(SDL_MESSAGEBOX_ERROR, std::string("窓を作れません: ") + SDL_GetError()); return 1; }
     SDL_SetRenderLogicalPresentation(g_ren, 640, 400, SDL_LOGICAL_PRESENTATION_LETTERBOX);
+    ime_apply_enabled();   // 日本語入力は切った状態で始める（IME=0 なら IME をつながない）
     g_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, 640, 480);   // 下 80 行は 640x480 のときだけ使う
     g_ovl = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 640, 400);
     SDL_SetTextureScaleMode(g_tex, ps.smooth ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
@@ -1699,6 +1837,11 @@ int main(int argc, char** argv) {
             machine_mouse(g_p->m, dx, dy, g_mouse_btn);
         }
         pad::poll(g_p->m, (SDL_GetWindowFlags(g_win) & SDL_WINDOW_INPUT_FOCUS) != 0);   // ゲームパッド（窓が前にいるときだけ）
+        if (g_ime_enabled) {   // 日本語入力: 確定した文字を積む・変換の窓の位置・タイトル（半角/全角 で開け閉めされたとき）
+            ime_feed();
+            ime_place();
+            if (ime_is_open() != g_ime_title) update_title();
+        }
         double emu_ms = 0;   // 1 フレームの実行にかかった時間（CPU の自動調整に使う）
         if (g_turbo) {
             // 早送り: 画面 1 枚ぶん（約 1/60 秒）の実時間いっぱいまでフレームを進め、最後の 1 枚だけ描く。
